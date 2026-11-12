@@ -109,6 +109,10 @@ async function loadCore() {
   status("Fetching data...");
   await setNow();
   for (const t of ["items", "vocab", "postings", "links", "xrefs"]) await loadTable(t);
+  try { await loadTable("authors"); } catch (e) {
+    await conn.query(`CREATE TABLE authors (login VARCHAR, flag VARCHAR, reason VARCHAR, busiest_day VARCHAR, busiest_day_prs INT,
+      busiest_day_repos INT, busiest_day_owners INT, prs_year INT, account_created VARCHAR, checked_utc VARCHAR)`);
+  }
   await conn.query(`CREATE TABLE bodies (number INT, body VARCHAR)`);
   await conn.query(`CREATE TABLE comments (number INT, author VARCHAR, author_association VARCHAR, created_at TIMESTAMP, body VARCHAR)`);
   await conn.query(`CREATE TABLE live_log (number INT, kind VARCHAR, seen_at TIMESTAMP)`);
@@ -150,8 +154,8 @@ SELECT i.number, i.is_pr, i.state, i.merged, i.draft, i.title,
        array_to_string(i.labels, ', ') AS labels, i.author,
        strftime(i.updated_at, '%Y-%m-%d') AS updated, strftime(i.created_at, '%Y-%m-%d') AS created,
        date_diff('day', i.updated_at, now_utc())::INT AS idle_days,
-       i.n_comments, coalesce(x.n_xin, 0) AS n_xin, s.bm25, s.nterms, i.snippet
-FROM s JOIN items i USING (number) LEFT JOIN xin x USING (number)
+       i.n_comments, coalesce(x.n_xin, 0) AS n_xin, s.bm25, s.nterms, i.snippet, nullif(a.flag, '') AS author_flag
+FROM s JOIN items i USING (number) LEFT JOIN xin x USING (number) LEFT JOIN authors a ON a.login = i.author
 WHERE ${where}
 ORDER BY s.bm25 DESC LIMIT ${limit}`;
 }
@@ -245,6 +249,10 @@ function pills(r) {
   return `<span class="pill ${s}">${r.is_pr ? "PR " : ""}${s}${r.draft ? " draft" : ""}</span>`;
 }
 
+function flagPill(flag) {
+  return flag ? `<span class="pill flag ${esc(flag)}" title="author's PRs elsewhere look like a PR farm; check the profile">author: ${esc(flag)}</span>` : "";
+}
+
 function markKey(query, n) { return query + "||" + n; }
 
 function renderResults(ms, nterms) {
@@ -255,7 +263,7 @@ function renderResults(ms, nterms) {
       const m = marks[markKey(lastQuery, r.number)];
       return `<div class="row" data-n="${r.number}">
         <div class="num">#${r.number}</div>
-        <div><div>${pills(r)}${esc(r.title)}</div>
+        <div><div>${pills(r)}${flagPill(r.author_flag)}${esc(r.title)}</div>
           <div class="meta">score ${r.score.toFixed(2)} | text ${r.f.bm25.toFixed(2)} | updated ${r.updated} | ${r.n_comments} comments | ${r.n_xin} xrefs${r.labels ? " | " + esc(r.labels) : ""}</div></div>
         <div class="marks"><button class="plus ${m && m.y === 1 ? "on" : ""}" data-mark="1" title="relevant">+</button><button class="minus ${m && m.y === 0 ? "on" : ""}" data-mark="0" title="not relevant">-</button></div>
       </div>`;
@@ -311,6 +319,7 @@ async function showDetail(n) {
   el.innerHTML = `
     <h3><a href="${ghUrl(n, it.is_pr)}" target="_blank" rel="noopener">#${n}</a> ${pills(it)}${esc(it.title)}</h3>
     <div class="muted">by ${esc(it.author)} (${esc(it.author_association)}) | created ${it.created} | updated ${it.updated} | ${it.n_comments} comments${it.labels ? " | " + esc(it.labels) : ""}</div>
+    <div id="d-author">${authorHTML(it.author, await authorRow(it.author))}</div>
     <p><button id="d-search">Search with this thread's key terms</button> <button id="d-thread">Show conversation</button></p>
     <h4>Explicit links (fixes / duplicate of)</h4>${jumpList(links, "None parsed.")}
     <h4>Mentioned by</h4>${jumpList(xin, "No other thread mentions it.")}
@@ -322,6 +331,77 @@ async function showDetail(n) {
     runSearch($("#q").value, { label: `like #${n}`, exclude: n });
   };
   $("#d-thread").onclick = () => showThread(n);
+  wireAuthor(it.author);
+}
+
+// ---------------------------------------------------------------- author check
+// Mirrors triage/authors.py: PRs from the past year, grouped by UTC day, counting
+// distinct repos and owners per day. A flag is a prompt to look, not a verdict.
+const WATCH_OWNERS = 10, HIGH_OWNERS = 20;
+const flagOf = (owners) => (owners >= HIGH_OWNERS ? "high" : owners >= WATCH_OWNERS ? "watch" : "");
+
+async function authorRow(login) {
+  if (!login) return null;
+  const [a] = await q(`SELECT * FROM authors WHERE login = ${sqlstr(login)}`);
+  return a || null;
+}
+
+function authorHTML(login, a) {
+  if (!login) return "";
+  const prof = `<a href="https://github.com/${esc(login)}" target="_blank" rel="noopener">profile</a>`;
+  const prs = `<a href="https://github.com/pulls?q=${encodeURIComponent(`is:pr author:${login} sort:created-desc`)}" target="_blank" rel="noopener">PRs everywhere</a>`;
+  let what;
+  if (!a) what = `<span class="muted">not checked in the snapshot (maintainers, bots and older threads are skipped)</span>`;
+  else if (a.flag) what = `${flagPill(a.flag)}${esc(a.reason)} <span class="muted">(checked ${esc(String(a.checked_utc).slice(0, 10))})</span>`;
+  else if (a.busiest_day) what = `<span class="muted">no burst: busiest day ${esc(a.busiest_day)}, ${a.busiest_day_prs} PRs to ${a.busiest_day_owners} owners; ${a.prs_year} PRs in the past year</span>`;
+  else what = `<span class="muted">${esc(a.reason || "no PRs in the past year")}</span>`;
+  return `<div class="authorbox"><b>Author ${esc(login)}</b> | ${prof} | ${prs} | <button id="d-author-check">Check now</button><div>${what}</div></div>`;
+}
+
+function wireAuthor(login) {
+  const b = $("#d-author-check"); if (!b) return;
+  b.onclick = async () => {
+    b.disabled = true; b.textContent = "Checking...";
+    try { $("#d-author").innerHTML = authorHTML(login, await liveAuthorCheck(login)); wireAuthor(login); }
+    catch (e) { b.disabled = false; b.textContent = "Check now"; b.insertAdjacentText("afterend", " " + e.message); }
+  };
+}
+
+async function liveAuthorCheck(login, maxPages = 3) {
+  const since = new Date(Date.now() - 365 * 864e5).toISOString().slice(0, 10);
+  const qs = encodeURIComponent(`type:pr author:${login} created:>=${since}`);
+  const items = []; let total = 0;
+  for (let p = 1; p <= maxPages; p++) {
+    let data;
+    try { ({ data } = await ghFetch(`search/issues?q=${qs}&sort=created&order=desc&per_page=100&page=${p}`)); }
+    catch (e) {
+      if (/ 422/.test(e.message)) return { login, flag: "", reason: "GitHub search will not list this user (restricted or hidden); check by hand" };
+      throw e;
+    }
+    total = data.total_count; items.push(...data.items);
+    if (data.items.length < 100) break;
+  }
+  const days = {};
+  let merged = 0, unmerged = 0;
+  for (const it of items) {
+    (days[it.created_at.slice(0, 10)] ||= []).push(it.repository_url.split("/").slice(-2).join("/"));
+    if (it.pull_request && it.pull_request.merged_at) merged++; else if (it.state === "closed") unmerged++;
+  }
+  let best = { owners: 0, repos: 0, prs: 0, day: null };
+  for (const [day, repos] of Object.entries(days)) {
+    const owners = new Set(repos.map((r) => r.split("/")[0])).size, nr = new Set(repos).size;
+    if (owners > best.owners || (owners === best.owners && nr > best.repos)) best = { owners, repos: nr, prs: repos.length, day };
+  }
+  const flag = flagOf(best.owners);
+  const oldest = Object.keys(days).sort()[0];
+  const more = items.length < total && best.day === oldest ? "+" : "";
+  const row = { login, flag, checked_utc: new Date().toISOString(), busiest_day: best.day, busiest_day_prs: best.prs,
+    busiest_day_repos: best.repos, busiest_day_owners: best.owners, prs_year: total,
+    reason: flag ? `${best.prs}${more} PRs to ${best.repos} repos of ${best.owners} owners on ${best.day}; ${total} PRs in the past year; of the ${items.length} fetched, ${merged} merged, ${unmerged} closed unmerged` : (items.length ? "" : "no PRs in the past year") };
+  await conn.query(`DELETE FROM authors WHERE login = ${sqlstr(login)}`);
+  await conn.query(`INSERT INTO authors (login, flag, reason, busiest_day, busiest_day_prs, busiest_day_repos, busiest_day_owners, prs_year, checked_utc)
+    VALUES (${sqlstr(login)}, ${sqlstr(flag)}, ${sqlstr(row.reason)}, ${best.day ? sqlstr(best.day) : "NULL"}, ${best.prs}, ${best.repos}, ${best.owners}, ${total}, ${sqlstr(row.checked_utc)})`);
+  return row;
 }
 
 $("#detail").addEventListener("click", (ev) => {
@@ -466,6 +546,10 @@ FROM postings p JOIN qt USING (term_id) JOIN items i USING (number), st
 GROUP BY ALL ORDER BY bm25 DESC LIMIT 30`],
   ["Threads touched since the snapshot (after a live refresh)", `SELECT l.number, l.kind, strftime(l.seen_at, '%Y-%m-%d %H:%M') AS seen_at, i.state, i.title
 FROM live_log l LEFT JOIN items i USING (number) ORDER BY l.seen_at DESC`],
+  ["Flagged submitters and their threads here", `SELECT a.login, a.flag, a.reason, list(i.number ORDER BY i.number DESC) AS threads,
+  count(*) FILTER (WHERE i.is_pr AND i.state = 'open') AS open_prs
+FROM authors a JOIN items i ON i.author = a.login WHERE a.flag <> ''
+GROUP BY a.login, a.flag, a.reason, a.busiest_day_owners ORDER BY a.busiest_day_owners DESC`],
   ["Comment volume by author association and year (loads comments)", `SELECT year(created_at) AS yr, author_association, count(*) AS n FROM comments GROUP BY ALL ORDER BY yr, n DESC`],
 ];
 let sqlRows = [];
@@ -609,7 +693,8 @@ function renderAbout() {
   <p><b>What this is.</b> A read-only lens on the <code>${esc(meta.repo)}</code> tracker. Every issue and PR thread is in one DuckDB database in your browser, with full-text ranking (BM25), parsed links ("fixes #N", "duplicate of #N") and every "#N" cross-reference.</p>
   <p><b>Freshness.</b> The data files come from a snapshot taken ${esc(meta.snapshot_utc)}. "Refresh from GitHub" merges in whatever changed since, using the public API: 60 calls an hour without a token, which is plenty for a day's changes.</p>
   <p><b>Search.</b> Describe the feature or bug in your own words. Results are ranked by text match, boosted by recency, cross-references, discussion size and open state (the boosts multiply the text match, so they never lift a non-matching thread). Change the weights with the sliders, or mark results and let the Calibration tab fit them.</p>
-  <p><b>SQL.</b> Every table is queryable: <code>items</code>, <code>postings</code>, <code>vocab</code>, <code>links</code>, <code>xrefs</code>, <code>xin</code>, <code>corpus_stats</code>, <code>live_log</code>, plus <code>bodies</code> and <code>comments</code>, which load on first use.</p>
+  <p><b>SQL.</b> Every table is queryable: <code>items</code>, <code>postings</code>, <code>vocab</code>, <code>links</code>, <code>xrefs</code>, <code>xin</code>, <code>corpus_stats</code>, <code>live_log</code>, <code>authors</code>, plus <code>bodies</code> and <code>comments</code>, which load on first use.</p>
+  <p><b>Submitters.</b> Recent non-maintainer authors are checked for PR-farm bursts: their PRs anywhere on GitHub in the past year, grouped by UTC day. A day with PRs to ${WATCH_OWNERS}+ distinct repository owners is flagged <i>watch</i>, ${HIGH_OWNERS}+ <i>high</i>. Owners rather than repos, so a person updating their own organisation's repos is not flagged. A flag is a reason to open the profile, not a verdict. "Check now" in a thread's detail repeats the check live for any author.</p>
   <p><b>Agents.</b> "Export ... as Markdown" bundles the top results with full bodies and conversations, ready to give to an agent.</p>
   <p class="muted">Corpus: ${meta.n_docs.toLocaleString()} threads, ${meta.n_terms.toLocaleString()} terms, ${meta.n_postings.toLocaleString()} postings. Text matching is lexical: rephrased duplicates can be missed.</p></div>`;
 }

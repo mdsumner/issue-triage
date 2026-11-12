@@ -21,6 +21,10 @@ point it elsewhere).
   marks and can fit the ranking weights to them. Marks export as CSV.
 - **SQL.** Every table is queryable, with presets (abandoned fix attempts, most
   cross-referenced issues, never-answered issues, BM25 by hand, ...).
+- **Submitter check.** Recent non-maintainer authors are checked for PR-farm
+  bursts (accounts that open dozens of PRs across unrelated projects in one
+  day). Flagged authors get a badge in results; any thread's detail pane can
+  re-run the check live. A flag is a reason to open the profile, not a verdict.
 - **Agent export.** The top results, with full bodies and conversations, as one
   Markdown file.
 - **From my tracker.** A picker over the open items of a downstream wish-list
@@ -33,7 +37,7 @@ point it elsewhere).
   so a result list can be shared as a link.
 
 Tables: `items`, `postings`, `vocab`, `links`, `xrefs`, `xin`, `corpus_stats`,
-`live_log`, plus `bodies` and `comments` (loaded on first use).
+`live_log`, `authors`, plus `bodies` and `comments` (loaded on first use).
 
 ### Deploy
 
@@ -45,6 +49,7 @@ Tables: `items`, `postings`, `vocab`, `links`, `xrefs`, `xin`, `corpus_stats`,
 ```sh
 pip install pandas pyarrow duckdb scikit-learn
 python triage/harvest.py --repo OSGeo/gdal --out snap      # needs an authenticated gh CLI
+python triage/authors.py --snap snap                       # optional: submitter check
 python build/build_data.py --snap snap --out site/data
 cd site && python -m http.server 8000                      # then open http://localhost:8000
 ```
@@ -61,11 +66,19 @@ extensions.duckdb.org CDNs. For fully offline use, set
   waiting on reporter, needs funding, ...)
 - `triage/dupes.py` - duplicate candidates by TF-IDF neighbours, with recall
   calibrated against issues already closed as duplicates
+- `triage/authors.py` - for recent non-maintainer authors, their PRs anywhere on
+  GitHub in the past year grouped by UTC day; flags days with PRs to 10+ (`watch`)
+  or 20+ (`high`) distinct repository owners. `--login X` checks one account.
 
 ```sh
 python triage/meta_sort.py --snap snap --out out
 python triage/dupes.py --snap snap --out out --k 10 --min-score 0.12
 ```
+
+The submitter check counts owners rather than repos so that someone updating
+their own organisation's repos is not flagged, but real maintainers still trip
+it: one fix pushed to every affected project in an ecosystem on the same day
+looks the same by volume. The merge counts in each reason help tell these apart.
 
 Text matching is lexical: duplicates worded differently can be missed, and every
 suggestion needs a maintainer's judgement.

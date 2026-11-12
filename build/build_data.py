@@ -10,6 +10,7 @@ links.parquet, meta.json). Output (site/data/):
   xrefs.parquet     src, dst: any "#N" mention between threads
   bodies.parquet    number, body (full issue/PR body; loaded on demand)
   comments.parquet  number, author, author_association, created_at, body
+  authors.parquet   submitter checks from triage/authors.py (empty if not run)
   meta.json         snapshot time, repo, counts, tokenizer settings
 
 The tokenizer MUST match tokenize() in site/app.js.
@@ -105,6 +106,14 @@ def main():
         TO '{a.out}/bodies.parquet' (FORMAT parquet, COMPRESSION zstd)""")
     con.sql(f"""COPY (SELECT number::INT number, author, author_association, timezone('UTC', created_at) created_at, body FROM c ORDER BY number, created_at)
         TO '{a.out}/comments.parquet' (FORMAT parquet, COMPRESSION zstd)""")
+    if os.path.exists(f"{S}/authors.parquet"):
+        con.sql(f"""COPY (SELECT * FROM read_parquet('{S}/authors.parquet'))
+            TO '{a.out}/authors.parquet' (FORMAT parquet, COMPRESSION zstd)""")
+    else:
+        con.sql(f"""COPY (SELECT NULL::VARCHAR login, NULL::VARCHAR flag, NULL::VARCHAR reason,
+            NULL::VARCHAR busiest_day, NULL::INT busiest_day_prs, NULL::INT busiest_day_repos,
+            NULL::INT busiest_day_owners, NULL::INT prs_year, NULL::VARCHAR account_created,
+            NULL::VARCHAR checked_utc WHERE false) TO '{a.out}/authors.parquet' (FORMAT parquet)""")
     meta = json.load(open(f"{S}/meta.json"))
     meta.update({"n_docs": N, "n_terms": len(df), "n_postings": len(post),
                  "avgdl": float(sum(dl.values()) / N), "title_weight": TITLE_WEIGHT,
