@@ -160,9 +160,10 @@ WHERE ${where}
 ORDER BY s.bm25 DESC LIMIT ${limit}`;
 }
 
-function filterSQL() {
+// `over` replaces the type / state controls, e.g. to count a browse view under the filters it sets.
+function filterSQL(over = {}) {
   const w = ["TRUE"];
-  const t = $("#f-type").value, st = $("#f-state").value, lab = $("#f-label").value.trim(), since = $("#f-since").value;
+  const t = over.type || $("#f-type").value, st = over.state || $("#f-state").value, lab = $("#f-label").value.trim(), since = $("#f-since").value;
   if (t === "issue") w.push("NOT i.is_pr");
   if (t === "pr") w.push("i.is_pr");
   if (st === "open") w.push("i.state = 'open'");
@@ -188,8 +189,11 @@ const fitX = (f) => FEATURES.map((F) => (F.key === "bm25" ? f.bm25 : f.bm25 * f[
 const scoreOf = (f) => fitX(f).reduce((a, v, j) => a + weights[FEATURES[j].key] * v, 0);
 
 async function runSearch(text, opts = {}) {
+  if (!text.trim() && !opts.label) return runView(currentView);
   const terms = [...new Set(tokenize(text))];
   lastQuery = opts.label || text.trim();
+  lastMode = "search";
+  markView(null);
   if (!terms.length) { $("#results").innerHTML = `<p class="muted">No searchable words in that query.</p>`; return; }
   const t0 = performance.now();
   const rows = await q(bm25SQL(terms, opts.where || filterSQL(), 400));
@@ -201,8 +205,80 @@ async function runSearch(text, opts = {}) {
   setHash(opts.hash || { q: text.trim() });
 }
 
+// ---------------------------------------------------------------- browse
+// Listings with no query text: the filter bar applies, the view adds a condition and an order.
+// A view's `set` puts the filter bar into the state it needs (visibly, so the user can change it).
+const FIX_BY = (cond) => `EXISTS (SELECT 1 FROM links l JOIN items p ON p.number = l.src WHERE l.dst = i.number AND l.kind = 'fixes' AND p.is_pr AND ${cond})`;
+const VIEWS = [
+  { key: "recent", label: "Recently active", order: "i.updated_at DESC" },
+  { key: "newest", label: "Newest", order: "i.created_at DESC" },
+  { key: "oldest", label: "Oldest", order: "i.created_at" },
+  { key: "idle", label: "Longest idle", order: "i.updated_at" },
+  { key: "talked", label: "Most commented", order: "i.n_comments DESC, i.updated_at DESC", where: "i.n_comments > 0" },
+  { key: "xref", label: "Most cross-referenced", order: "coalesce(x.n_xin, 0) DESC, i.updated_at DESC", where: "coalesce(x.n_xin, 0) > 0" },
+  { key: "silent", label: "No comments yet", order: "i.created_at", where: "i.n_comments = 0" },
+  { key: "fixing", label: "Open PR claims a fix", order: "i.updated_at DESC", where: FIX_BY("p.state = 'open'"), set: { type: "issue" } },
+  { key: "abandoned", label: "Fix attempt abandoned", order: "i.updated_at DESC",
+    where: `${FIX_BY("p.state = 'closed' AND NOT p.merged")} AND NOT ${FIX_BY("(p.merged OR p.state = 'open')")}`, set: { type: "issue" } },
+  { key: "flagged", label: "By flagged authors", order: "i.created_at DESC", where: "coalesce(a.flag, '') <> ''", set: { type: "all", state: "all" } },
+];
+const BROWSE_FROM = `FROM items i LEFT JOIN xin x USING (number) LEFT JOIN authors a ON a.login = i.author`;
+let currentView = "recent";
+let lastMode = "search";
+
+function renderBrowse() {
+  $("#browse").innerHTML = `<span class="muted">Browse (uses the filters above):</span>` +
+    VIEWS.map((v) => `<button type="button" data-view="${v.key}">${esc(v.label)}<span class="n"></span></button>`).join("");
+}
+function markView(key) {
+  document.querySelectorAll("#browse button").forEach((b) => b.classList.toggle("on", b.dataset.view === key));
+}
+// One pass over items counts every view under the current filters (with the view's own `set` applied).
+async function updateViewCounts() {
+  const cols = VIEWS.map((v) => `count(*) FILTER (WHERE ${filterSQL(v.set)} AND ${v.where || "TRUE"})::INT AS "${v.key}"`).join(", ");
+  try {
+    const [c] = await q(`SELECT ${cols} ${BROWSE_FROM}`);
+    for (const v of VIEWS) {
+      const b = document.querySelector(`#browse button[data-view="${v.key}"] .n`);
+      if (b) b.textContent = c[v.key].toLocaleString();
+    }
+  } catch (e) { console.warn("view counts:", e.message); }
+}
+
+async function runView(key, limit = 200) {
+  const v = VIEWS.find((x) => x.key === key) || VIEWS[0];
+  currentView = v.key;
+  if (v.set) {
+    if (v.set.type) $("#f-type").value = v.set.type;
+    if (v.set.state) $("#f-state").value = v.set.state;
+  }
+  const t0 = performance.now();
+  const where = filterSQL() + (v.where ? ` AND ${v.where}` : "");
+  lastResults = await q(`SELECT i.number, i.is_pr, i.state, i.merged, i.draft, i.title,
+      array_to_string(i.labels, ', ') AS labels, i.author,
+      strftime(i.updated_at, '%Y-%m-%d') AS updated, strftime(i.created_at, '%Y-%m-%d') AS created,
+      date_diff('day', i.updated_at, now_utc())::INT AS idle_days,
+      i.n_comments, coalesce(x.n_xin, 0)::INT AS n_xin, nullif(a.flag, '') AS author_flag, count(*) OVER ()::INT AS n_total
+    ${BROWSE_FROM} WHERE ${where} ORDER BY ${v.order}, i.number DESC LIMIT ${limit}`);
+  lastQuery = `browse: ${v.label}`;
+  lastMode = "browse";
+  markView(v.key);
+  renderResults(performance.now() - t0, 0);
+  updateViewCounts();
+  setHash({ view: v.key });
+}
+
+$("#browse").addEventListener("click", (ev) => {
+  const b = ev.target.closest("button[data-view]"); if (!b) return;
+  $("#q").value = "";
+  runView(b.dataset.view);
+});
+for (const id of ["#f-type", "#f-state", "#f-label", "#f-since"]) {
+  $(id).addEventListener("change", () => { if (lastMode === "browse") runView(currentView); else updateViewCounts(); });
+}
+
 // ---------------------------------------------------------------- deep links
-// #q=<text> runs a search, #wish=<tracker issue number> runs that wish, #live refreshes.
+// #q=<text> runs a search, #wish=<tracker issue number> runs that wish, #view=<key> opens a browse view, #live refreshes.
 function hashParams() {
   const h = location.hash.slice(1);
   return h === "live" ? new URLSearchParams("live=1") : new URLSearchParams(h);
@@ -258,6 +334,17 @@ function markKey(query, n) { return query + "||" + n; }
 function renderResults(ms, nterms) {
   const el = $("#results");
   if (!lastResults.length) { el.innerHTML = `<p class="muted">No matches.</p>`; return; }
+  if (lastMode === "browse") {
+    const tot = lastResults[0].n_total;
+    el.innerHTML = `<p class="muted"><b>${esc(lastQuery.replace(/^browse: /, ""))}</b>: ${tot.toLocaleString()} threads${tot > lastResults.length ? `, first ${lastResults.length} shown` : ""}, ${ms.toFixed(0)} ms. Type a description above to search instead.</p>` +
+      lastResults.map((r) => `<div class="row" data-n="${r.number}">
+        <div class="num">#${r.number}</div>
+        <div><div>${pills(r)}${flagPill(r.author_flag)}${esc(r.title)}</div>
+          <div class="meta">by ${esc(r.author)} | created ${r.created} | updated ${r.updated} (${r.idle_days} days ago) | ${r.n_comments} comments | ${r.n_xin} xrefs${r.labels ? " | " + esc(r.labels) : ""}</div></div>
+        <div></div>
+      </div>`).join("");
+    return;
+  }
   el.innerHTML = `<p class="muted">${lastResults.length} shown, ${nterms} query terms, ${ms.toFixed(0)} ms. Query: <b>${esc(lastQuery.slice(0, 120))}</b></p>` +
     lastResults.map((r) => {
       const m = marks[markKey(lastQuery, r.number)];
@@ -426,6 +513,7 @@ $("#weights").addEventListener("input", (ev) => {
   const k = ev.target.dataset.w; if (!k) return;
   weights[k] = +ev.target.value; ev.target.nextElementSibling.textContent = weights[k].toFixed(2);
   save(WEIGHTS_KEY, weights);
+  if (lastMode !== "search") return;
   for (const r of lastResults) r.score = scoreOf(r.f);
   lastResults.sort((a, b) => b.score - a.score); renderResults(0, 0);
 });
@@ -506,7 +594,7 @@ function download(name, text, type = "text/plain") {
 
 $("#x-csv").onclick = () => {
   const n = +$("#x-n").value || 10;
-  download("issuescope-results.csv", toCSV(lastResults.slice(0, n).map((r) => ({ number: r.number, url: ghUrl(r.number, r.is_pr), is_pr: r.is_pr, state: r.state, title: r.title, labels: r.labels, updated: r.updated, score: r.score.toFixed(3), text_match: r.f.bm25.toFixed(3) }))));
+  download("issuescope-results.csv", toCSV(lastResults.slice(0, n).map((r) => ({ number: r.number, url: ghUrl(r.number, r.is_pr), is_pr: r.is_pr, state: r.state, title: r.title, labels: r.labels, updated: r.updated, n_comments: r.n_comments, n_xin: r.n_xin, score: r.score == null ? "" : r.score.toFixed(3), text_match: r.f ? r.f.bm25.toFixed(3) : "" }))));
 };
 $("#x-md").onclick = async () => {
   const n = +$("#x-n").value || 10; const rs = lastResults.slice(0, n);
@@ -674,6 +762,7 @@ async function liveRefresh() {
     // keep xrefs to threads we know about, deduplicated
     await conn.query(`CREATE OR REPLACE TABLE xrefs AS SELECT DISTINCT x.src, x.dst FROM xrefs x JOIN items i ON i.number = x.dst WHERE x.src <> x.dst`);
     liveCount += iss.items.length;
+    if (lastMode === "browse") runView(currentView); else updateViewCounts();
     $("#live-msg").textContent = `Live: ${iss.items.length} threads and ${com.items.length} comments merged (changed since ${since}). API calls left this hour: ${com.remaining ?? iss.remaining ?? "unknown"}.`;
   } catch (e) {
     $("#live-msg").textContent = "Live refresh failed: " + e.message;
@@ -693,6 +782,7 @@ function renderAbout() {
   <p><b>What this is.</b> A read-only lens on the <code>${esc(meta.repo)}</code> tracker. Every issue and PR thread is in one DuckDB database in your browser, with full-text ranking (BM25), parsed links ("fixes #N", "duplicate of #N") and every "#N" cross-reference.</p>
   <p><b>Freshness.</b> The data files come from a snapshot taken ${esc(meta.snapshot_utc)}. "Refresh from GitHub" merges in whatever changed since, using the public API: 60 calls an hour without a token, which is plenty for a day's changes.</p>
   <p><b>Search.</b> Describe the feature or bug in your own words. Results are ranked by text match, boosted by recency, cross-references, discussion size and open state (the boosts multiply the text match, so they never lift a non-matching thread). Change the weights with the sliders, or mark results and let the Calibration tab fit them.</p>
+  <p><b>Browse.</b> The buttons under the search box list threads without any query text: by activity, age, discussion, cross-references, fix status or flagged author. The filters apply, and the numbers are counts under them. Searching with an empty box reruns the current listing.</p>
   <p><b>SQL.</b> Every table is queryable: <code>items</code>, <code>postings</code>, <code>vocab</code>, <code>links</code>, <code>xrefs</code>, <code>xin</code>, <code>corpus_stats</code>, <code>live_log</code>, <code>authors</code>, plus <code>bodies</code> and <code>comments</code>, which load on first use.</p>
   <p><b>Submitters.</b> Recent non-maintainer authors are checked for PR-farm bursts: their PRs anywhere on GitHub in the past year, grouped by UTC day. A day with PRs to ${WATCH_OWNERS}+ distinct repository owners is flagged <i>watch</i>, ${HIGH_OWNERS}+ <i>high</i>. Owners rather than repos, so a person updating their own organisation's repos is not flagged. A flag is a reason to open the profile, not a verdict. "Check now" in a thread's detail repeats the check live for any author.</p>
   <p><b>Agents.</b> "Export ... as Markdown" bundles the top results with full bodies and conversations, ready to give to an agent.</p>
@@ -711,13 +801,14 @@ $("#gh-token").addEventListener("change", () => { try { sessionStorage.setItem("
   try {
     await initDuckDB();
     await loadCore();
-    renderWeights(); initSQL(); renderAbout();
+    renderWeights(); renderBrowse(); initSQL(); renderAbout();
     $("#live-msg").textContent = `Snapshot ${meta.snapshot_utc.slice(0, 16).replace("T", " ")} UTC. Refresh to merge in later changes.`;
     await loadWishes();
     const hp = hashParams();
-    if (hp.get("live")) liveRefresh();
+    if (hp.get("live")) { await runView(currentView); liveRefresh(); }
     else if (hp.get("wish")) runWish(hp.get("wish"));
     else if (hp.get("q")) { $("#q").value = hp.get("q"); runSearch(hp.get("q")); }
+    else await runView(hp.get("view") || currentView);
   } catch (e) {
     status("Failed to start: " + e.message);
     console.error(e);

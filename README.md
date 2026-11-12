@@ -12,6 +12,12 @@ point it elsewhere).
 - **Search by description.** Describe the feature or bug you have in mind; BM25
   ranking over every issue and PR thread (titles, bodies and comments) finds the
   open issues it belongs with and the merged PRs that set the pattern.
+- **Browse.** One-click listings with no query text, so the page opens on
+  something: recently active (the default), newest, oldest, longest idle, most
+  commented, most cross-referenced, no comments yet, open issues with an open
+  PR claiming a fix, issues whose only fix attempts were closed unmerged, and
+  threads by flagged authors. The Type / State / Label / Since filters apply,
+  and each button shows its count under them.
 - **Relationships.** For any thread: parsed `fixes #N` / `duplicate of #N` links,
   every `#N` mention in both directions, similar threads from its own key terms,
   and the full conversation.
@@ -33,6 +39,8 @@ point it elsewhere).
   wish (query label `tracker #N`). Set `window.ISSUESCOPE_WISHES` to another
   URL, or to `""` to hide the picker.
 - **Deep links.** `#q=<words>` runs a search, `#wish=<N>` runs tracker item N,
+  `#view=<key>` opens a browse view (`recent`, `newest`, `oldest`, `idle`,
+  `talked`, `xref`, `silent`, `fixing`, `abandoned`, `flagged`),
   `#live` refreshes from GitHub on load. The address bar follows each search,
   so a result list can be shared as a link.
 
